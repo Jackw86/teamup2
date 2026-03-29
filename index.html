@@ -1,0 +1,2077 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
+<meta name="theme-color" content="#0a0a0f"/>
+<meta name="description" content="TeamUp — Sports team management. Schedules, RSVP, chat and team news in one place."/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<meta name="apple-mobile-web-app-title" content="TeamUp"/>
+<link rel="manifest" href="manifest.json"/>
+<link rel="apple-touch-icon" href="icons/icon-192.png"/>
+<title>TeamUp — Your Team. Together.</title>
+
+<!-- Google Fonts: Syne (display) + DM Sans (body) -->
+<link rel="preconnect" href="https://fonts.googleapis.com"/>
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;1,9..40,400&display=swap" rel="stylesheet"/>
+
+<!-- Firebase v10 modular SDK -->
+<script type="module">
+import { initializeApp }           from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import { getAuth, onAuthStateChanged, signInWithPhoneNumber, RecaptchaVerifier,
+         signInWithEmailLink, sendSignInLinkToEmail, isSignInWithEmailLink, signOut }
+  from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import { getFirestore, collection, doc, getDoc, getDocs, setDoc, addDoc,
+         updateDoc, deleteDoc, onSnapshot, query, where, orderBy, limit,
+         serverTimestamp, arrayUnion, arrayRemove, Timestamp, increment }
+  from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 🔥 FIREBASE CONFIG — replace with your project's config
+// Get from: Firebase Console → Project Settings → Your apps → Web app
+// ─────────────────────────────────────────────────────────────────────────────
+const firebaseConfig = {
+  apiKey:            "YOUR_API_KEY",
+  authDomain:        "YOUR_PROJECT_ID.firebaseapp.com",
+  projectId:         "YOUR_PROJECT_ID",
+  storageBucket:     "YOUR_PROJECT_ID.appspot.com",
+  messagingSenderId: "YOUR_SENDER_ID",
+  appId:             "YOUR_APP_ID"
+};
+
+const app  = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db   = getFirestore(app);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// STATE
+// ─────────────────────────────────────────────────────────────────────────────
+let state = {
+  user:         null,
+  profile:      null,
+  teams:        [],
+  activeTeamId: null,
+  events:       [],
+  posts:        [],
+  members:      [],
+  chats:        [],
+  messages:     [],
+  activeChatId: null,
+  activeTab:    'home',
+  rsvps:        {},
+  unsubs:       [],
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ROUTER — tiny hash-based router
+// ─────────────────────────────────────────────────────────────────────────────
+const routes = {
+  'welcome':    renderWelcome,
+  'login':      renderLogin,
+  'verify':     renderVerify,
+  'onboarding': renderOnboarding,
+  'home':       renderApp,
+  'schedule':   renderApp,
+  'chat':       renderApp,
+  'profile':    renderApp,
+};
+
+function navigate(route, params = {}) {
+  state.activeTab = route;
+  window.location.hash = route;
+  render();
+}
+window.navigate = navigate;
+
+window.addEventListener('hashchange', render);
+
+// ─────────────────────────────────────────────────────────────────────────────
+// AUTH LISTENER — boots the app
+// ─────────────────────────────────────────────────────────────────────────────
+onAuthStateChanged(auth, async (user) => {
+  if (user) {
+    state.user = user;
+    const snap = await getDoc(doc(db, 'users', user.uid));
+    state.profile = snap.exists() ? snap.data() : null;
+    if (!state.profile?.onboardingComplete) {
+      navigate('onboarding');
+    } else {
+      await loadTeams();
+      navigate('home');
+    }
+  } else {
+    state.user    = null;
+    state.profile = null;
+    navigate('welcome');
+  }
+});
+
+// Check for email sign-in link on load
+if (isSignInWithEmailLink(auth, window.location.href)) {
+  const email = localStorage.getItem('tu_email');
+  if (email) {
+    signInWithEmailLink(auth, email, window.location.href)
+      .then(async (result) => {
+        localStorage.removeItem('tu_email');
+        await ensureUserDoc(result.user);
+      })
+      .catch(err => showToast(err.message, 'error'));
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FIRESTORE HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
+async function ensureUserDoc(user) {
+  const ref = doc(db, 'users', user.uid);
+  const snap = await getDoc(ref);
+  if (!snap.exists()) {
+    await setDoc(ref, {
+      uid: user.uid,
+      displayName: user.displayName || '',
+      email: user.email || null,
+      phone: user.phoneNumber || null,
+      photoURL: user.photoURL || null,
+      createdAt: serverTimestamp(),
+      fcmTokens: [],
+      onboardingComplete: false,
+    });
+  }
+}
+
+async function loadTeams() {
+  if (!state.user) return;
+  try {
+    const indexSnap = await getDocs(
+      collection(db, 'userTeams', state.user.uid, 'teams')
+    );
+    const teamIds = indexSnap.docs.map(d => d.id);
+    if (!teamIds.length) { state.teams = []; return; }
+
+    const teamDocs = await Promise.all(
+      teamIds.map(id => getDoc(doc(db, 'teams', id)))
+    );
+    state.teams = teamDocs
+      .filter(d => d.exists())
+      .map(d => ({ id: d.id, ...d.data() }));
+
+    if (!state.activeTeamId && state.teams.length) {
+      state.activeTeamId = state.teams[0].id;
+      await loadTeamData(state.activeTeamId);
+    }
+  } catch(e) { console.warn('loadTeams:', e); }
+}
+
+async function loadTeamData(teamId) {
+  state.unsubs.forEach(u => u());
+  state.unsubs = [];
+
+  // Events
+  const evUnsub = onSnapshot(
+    query(collection(db,'teams',teamId,'events'),
+          orderBy('startsAt','asc'), limit(20)),
+    snap => { state.events = snap.docs.map(d=>({id:d.id,...d.data()})); renderApp(); }
+  );
+
+  // Posts
+  const postUnsub = onSnapshot(
+    query(collection(db,'teams',teamId,'posts'),
+          orderBy('createdAt','desc'), limit(20)),
+    snap => { state.posts = snap.docs.map(d=>({id:d.id,...d.data()})); renderApp(); }
+  );
+
+  // Members
+  const memUnsub = onSnapshot(
+    query(collection(db,'teams',teamId,'members'),
+          where('isActive','==',true)),
+    snap => { state.members = snap.docs.map(d=>({...d.data()})); renderApp(); }
+  );
+
+  state.unsubs = [evUnsub, postUnsub, memUnsub];
+}
+
+async function loadChat(chatId) {
+  state.activeChatId = chatId;
+  const msgUnsub = onSnapshot(
+    query(collection(db,'chats',chatId,'messages'),
+          orderBy('sentAt','asc'), limit(50)),
+    snap => { state.messages = snap.docs.map(d=>({id:d.id,...d.data()})); renderChatRoom(); }
+  );
+  state.unsubs.push(msgUnsub);
+}
+
+async function createTeam(name, sport) {
+  if (!state.user || !state.profile) return;
+  const teamRef = doc(collection(db, 'teams'));
+  const code = randomCode();
+  const batch_ops = [];
+
+  await setDoc(teamRef, {
+    name, sport,
+    photoURL: null,
+    createdBy: state.user.uid,
+    createdAt: serverTimestamp(),
+    isPro: false,
+    proExpiresAt: null,
+    inviteCode: code,
+    settings: {
+      postPermission: 'all',
+      rsvpCutoffHours: null,
+      contactVisibility: { phone: 'admins', email: 'admins' }
+    }
+  });
+
+  await setDoc(doc(db,'teams',teamRef.id,'members',state.user.uid), {
+    userId: state.user.uid,
+    role: 'admin',
+    displayName: state.profile.displayName,
+    photoURL: state.profile.photoURL || null,
+    joinedAt: serverTimestamp(),
+    phone: null, email: null,
+    isActive: true,
+    linkedPlayerIds: [],
+  });
+
+  await setDoc(doc(db,'userTeams',state.user.uid,'teams',teamRef.id), {
+    joinedAt: serverTimestamp()
+  });
+
+  await setDoc(doc(db,'invites',code), {
+    teamId: teamRef.id, code,
+    createdAt: serverTimestamp(), expiresAt: null
+  });
+
+  await loadTeams();
+  state.activeTeamId = teamRef.id;
+  await loadTeamData(teamRef.id);
+  showToast('Team created! 🎉');
+  navigate('home');
+}
+
+async function joinTeam(code, role) {
+  if (!state.user || !state.profile) return;
+  const invSnap = await getDoc(doc(db,'invites',code.toUpperCase()));
+  if (!invSnap.exists()) throw new Error('Invalid invite code.');
+  const { teamId } = invSnap.data();
+  const existing = await getDoc(doc(db,'teams',teamId,'members',state.user.uid));
+  if (existing.exists()) throw new Error("You're already in this team.");
+
+  await setDoc(doc(db,'teams',teamId,'members',state.user.uid), {
+    userId: state.user.uid, role,
+    displayName: state.profile.displayName,
+    photoURL: state.profile.photoURL || null,
+    joinedAt: serverTimestamp(),
+    phone: null, email: null,
+    isActive: true, linkedPlayerIds: [],
+  });
+  await setDoc(doc(db,'userTeams',state.user.uid,'teams',teamId), {
+    joinedAt: serverTimestamp()
+  });
+  await loadTeams();
+  state.activeTeamId = teamId;
+  await loadTeamData(teamId);
+  showToast('Joined team! 🎉');
+  navigate('home');
+}
+
+async function createEvent(data) {
+  if (!state.activeTeamId || !state.user) return;
+  await addDoc(collection(db,'teams',state.activeTeamId,'events'), {
+    ...data,
+    teamId: state.activeTeamId,
+    createdBy: state.user.uid,
+    createdAt: serverTimestamp(),
+    reminderSentAt: null,
+    rsvpCutoffAt: null,
+    maxAttendees: null,
+  });
+  showToast('Event created ✅');
+}
+
+async function setRSVP(eventId, status, comment='') {
+  if (!state.activeTeamId || !state.user || !state.profile) return;
+  await setDoc(
+    doc(db,'teams',state.activeTeamId,'events',eventId,'rsvps',state.user.uid),
+    { userId: state.user.uid, displayName: state.profile.displayName,
+      status, comment: comment||null, respondedAt: serverTimestamp() },
+    { merge: true }
+  );
+  state.rsvps[eventId] = status;
+  showToast(status === 'yes' ? 'Going ✅' : status === 'no' ? "Can't go ❌" : 'Maybe 🤔');
+  renderApp();
+}
+
+async function loadRSVPs(eventId) {
+  if (!state.activeTeamId) return [];
+  const snap = await getDocs(
+    collection(db,'teams',state.activeTeamId,'events',eventId,'rsvps')
+  );
+  return snap.docs.map(d => d.data());
+}
+
+async function createPost(text) {
+  if (!state.activeTeamId || !state.user || !state.profile) return;
+  await addDoc(collection(db,'teams',state.activeTeamId,'posts'), {
+    authorId: state.user.uid,
+    authorName: state.profile.displayName,
+    authorPhoto: state.profile.photoURL || null,
+    text: text.trim(), mediaUrls: [], mediaType: null,
+    createdAt: serverTimestamp(),
+    seenBy: [state.user.uid],
+    reactions: {}, isPinned: false, commentCount: 0,
+    teamId: state.activeTeamId,
+  });
+  showToast('Posted! 🎉');
+}
+
+async function toggleReaction(postId, emoji) {
+  if (!state.activeTeamId || !state.user) return;
+  const postRef = doc(db,'teams',state.activeTeamId,'posts',postId);
+  const post = state.posts.find(p => p.id === postId);
+  if (!post) return;
+  const existing = post.reactions?.[emoji] || [];
+  const hasReacted = existing.includes(state.user.uid);
+  await updateDoc(postRef, {
+    [`reactions.${emoji}`]: hasReacted
+      ? arrayRemove(state.user.uid)
+      : arrayUnion(state.user.uid)
+  });
+}
+
+async function sendMessage(text) {
+  if (!state.activeChatId || !state.user || !state.profile) return;
+  await addDoc(collection(db,'chats',state.activeChatId,'messages'), {
+    senderId: state.user.uid,
+    senderName: state.profile.displayName,
+    senderPhoto: state.profile.photoURL || null,
+    text: text.trim(), mediaUrl: null, mediaType: null,
+    sentAt: serverTimestamp(),
+    readBy: [state.user.uid],
+  });
+  await updateDoc(doc(db,'chats',state.activeChatId), {
+    lastMessage: { text: text.trim(), senderId: state.user.uid, sentAt: serverTimestamp() }
+  });
+}
+
+function randomCode(len=6) {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  return Array.from({length:len},()=>chars[Math.floor(Math.random()*chars.length)]).join('');
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RENDER ENGINE
+// ─────────────────────────────────────────────────────────────────────────────
+function render() {
+  const hash = window.location.hash.replace('#','') || 'welcome';
+  const fn = routes[hash] || renderWelcome;
+  fn();
+}
+
+function renderWelcome() {
+  document.getElementById('root').innerHTML = `
+    <div class="auth-screen">
+      <div class="auth-hero">
+        <div class="logo-mark">⚡</div>
+        <h1 class="brand-name">TeamUp</h1>
+        <p class="brand-tagline">Your Team. Together.</p>
+      </div>
+      <div class="auth-features">
+        <div class="feature-pill">📅 Schedules</div>
+        <div class="feature-pill">✅ RSVP</div>
+        <div class="feature-pill">💬 Chat</div>
+        <div class="feature-pill">📸 Feed</div>
+      </div>
+      <div class="auth-actions">
+        <button class="btn btn-primary" onclick="navigate('login')">Get started</button>
+        <button class="btn btn-ghost" onclick="navigate('login')">I have an account</button>
+      </div>
+      <p class="legal-note">By continuing you agree to our <a href="docs/terms-of-service.html" target="_blank">Terms</a> &amp; <a href="docs/privacy-policy.html" target="_blank">Privacy Policy</a></p>
+    </div>`;
+}
+
+function renderLogin() {
+  document.getElementById('root').innerHTML = `
+    <div class="auth-screen">
+      <button class="back-btn" onclick="navigate('welcome')">← Back</button>
+      <div class="auth-form-header">
+        <h2>Sign in</h2>
+        <p>Enter your email to receive a magic link.</p>
+      </div>
+      <div class="form-group">
+        <input id="email-input" class="input" type="email" placeholder="your@email.com"
+          autocomplete="email" autofocus/>
+      </div>
+      <button class="btn btn-primary" id="send-link-btn" onclick="handleSendLink()">
+        Send magic link →
+      </button>
+      <div class="divider"><span>or</span></div>
+      <div id="recaptcha-container"></div>
+      <div class="form-group">
+        <input id="phone-input" class="input" type="tel" placeholder="+44 7700 900000"/>
+      </div>
+      <button class="btn btn-secondary" onclick="handlePhoneLogin()">
+        Send SMS code
+      </button>
+    </div>`;
+}
+
+async function handleSendLink() {
+  const email = document.getElementById('email-input')?.value?.trim();
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    showToast('Enter a valid email', 'error'); return;
+  }
+  const btn = document.getElementById('send-link-btn');
+  btn.textContent = 'Sending…'; btn.disabled = true;
+  try {
+    const actionCodeSettings = {
+      url: window.location.origin + window.location.pathname,
+      handleCodeInApp: true,
+    };
+    await sendSignInLinkToEmail(auth, email, actionCodeSettings);
+    localStorage.setItem('tu_email', email);
+    document.getElementById('root').innerHTML = `
+      <div class="auth-screen">
+        <div class="check-email">
+          <div class="big-emoji">📬</div>
+          <h2>Check your email</h2>
+          <p>We sent a magic link to <strong>${email}</strong>.<br/>Tap it to sign in.</p>
+          <button class="btn btn-ghost" onclick="navigate('login')">Use different email</button>
+        </div>
+      </div>`;
+  } catch(e) {
+    showToast(e.message, 'error');
+    btn.textContent = 'Send magic link →'; btn.disabled = false;
+  }
+}
+window.handleSendLink = handleSendLink;
+
+let phoneConfirmation = null;
+async function handlePhoneLogin() {
+  const phone = document.getElementById('phone-input')?.value?.trim();
+  if (!phone) { showToast('Enter a phone number','error'); return; }
+  try {
+    if (!window.recaptchaVerifier) {
+      window.recaptchaVerifier = new RecaptchaVerifier(auth, 'recaptcha-container', { size: 'invisible' });
+    }
+    phoneConfirmation = await signInWithPhoneNumber(auth, phone, window.recaptchaVerifier);
+    navigate('verify');
+    localStorage.setItem('tu_phone', phone);
+  } catch(e) { showToast(e.message,'error'); }
+}
+window.handlePhoneLogin = handlePhoneLogin;
+
+function renderVerify() {
+  document.getElementById('root').innerHTML = `
+    <div class="auth-screen">
+      <button class="back-btn" onclick="navigate('login')">← Back</button>
+      <div class="auth-form-header">
+        <h2>Enter code</h2>
+        <p>We sent a 6-digit code to ${localStorage.getItem('tu_phone') || 'your phone'}.</p>
+      </div>
+      <div class="otp-grid">
+        ${[0,1,2,3,4,5].map(i=>`<input class="otp-input" id="otp-${i}" maxlength="1" type="tel"
+          inputmode="numeric" oninput="otpInput(${i},this)"
+          onkeydown="otpKey(${i},event)"/>`).join('')}
+      </div>
+      <button class="btn btn-primary" onclick="handleVerifyOTP()">Verify →</button>
+    </div>`;
+  document.getElementById('otp-0')?.focus();
+}
+
+window.otpInput = function(i, el) {
+  if (el.value.length === 6) {
+    const digits = el.value.split('');
+    digits.forEach((d,j) => { const inp = document.getElementById(`otp-${j}`); if(inp) inp.value=d; });
+    document.getElementById('otp-5')?.focus();
+    return;
+  }
+  el.value = el.value.slice(-1);
+  if (el.value && i < 5) document.getElementById(`otp-${i+1}`)?.focus();
+};
+window.otpKey = function(i, e) {
+  if (e.key === 'Backspace' && !document.getElementById(`otp-${i}`)?.value && i > 0)
+    document.getElementById(`otp-${i-1}`)?.focus();
+};
+async function handleVerifyOTP() {
+  const code = [0,1,2,3,4,5].map(i=>document.getElementById(`otp-${i}`)?.value||'').join('');
+  if (code.length < 6) { showToast('Enter all 6 digits','error'); return; }
+  try {
+    const result = await phoneConfirmation?.confirm(code);
+    if (result) await ensureUserDoc(result.user);
+  } catch(e) { showToast('Invalid code — try again','error'); }
+}
+window.handleVerifyOTP = handleVerifyOTP;
+
+function renderOnboarding() {
+  document.getElementById('root').innerHTML = `
+    <div class="auth-screen">
+      <div class="auth-form-header">
+        <h2>What's your name?</h2>
+        <p>This is how teammates will see you.</p>
+      </div>
+      <div class="avatar-picker" onclick="document.getElementById('avatar-file').click()">
+        <div id="avatar-preview" class="avatar-placeholder">📷<br/><small>Add photo</small></div>
+        <input id="avatar-file" type="file" accept="image/*" style="display:none"
+          onchange="previewAvatar(this)"/>
+      </div>
+      <div class="form-group">
+        <input id="name-input" class="input" type="text"
+          placeholder="Your full name" autocapitalize="words" autofocus/>
+      </div>
+      <button class="btn btn-primary" onclick="handleOnboarding()">Let's go →</button>
+    </div>`;
+}
+
+window.previewAvatar = function(input) {
+  const file = input.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = e => {
+    document.getElementById('avatar-preview').innerHTML =
+      `<img src="${e.target.result}" style="width:80px;height:80px;border-radius:50%;object-fit:cover"/>`;
+  };
+  reader.readAsDataURL(file);
+};
+
+async function handleOnboarding() {
+  const name = document.getElementById('name-input')?.value?.trim();
+  if (!name || name.length < 2) { showToast('Enter your name','error'); return; }
+  if (!state.user) return;
+  await setDoc(doc(db,'users',state.user.uid), {
+    uid: state.user.uid,
+    displayName: name,
+    photoURL: null,
+    onboardingComplete: true,
+    updatedAt: serverTimestamp(),
+  }, { merge: true });
+  state.profile = { ...state.profile, displayName: name, onboardingComplete: true };
+  await loadTeams();
+  navigate('home');
+}
+window.handleOnboarding = handleOnboarding;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MAIN APP SHELL
+// ─────────────────────────────────────────────────────────────────────────────
+function renderApp() {
+  const tab = state.activeTab || 'home';
+  let content = '';
+  if (tab === 'home')     content = renderFeed();
+  if (tab === 'schedule') content = renderSchedule();
+  if (tab === 'chat')     content = renderChatList();
+  if (tab === 'profile')  content = renderProfile();
+
+  document.getElementById('root').innerHTML = `
+    <div class="app-shell">
+      ${renderHeader()}
+      <main class="app-main" id="app-main">${content}</main>
+      ${renderTabBar()}
+    </div>`;
+
+  // Re-attach dynamic handlers after re-render
+  attachHandlers();
+}
+
+function renderHeader() {
+  const team = state.teams.find(t => t.id === state.activeTeamId);
+  const isPro = team?.isPro;
+  return `
+    <header class="app-header">
+      <div class="header-team" onclick="toggleTeamSwitcher()">
+        <div class="team-avatar-sm">${team ? team.name.charAt(0).toUpperCase() : '⚡'}</div>
+        <div class="header-team-info">
+          <span class="header-team-name">${team?.name || 'TeamUp'}</span>
+          ${state.teams.length > 1 ? '<span class="header-switch">Switch ▾</span>' : ''}
+        </div>
+        ${isPro ? '<span class="pro-badge">PRO</span>' : ''}
+      </div>
+      <div class="header-actions">
+        ${state.activeTab === 'home'     ? `<button class="icon-btn" onclick="showCreatePost()" title="New post">✏️</button>` : ''}
+        ${state.activeTab === 'schedule' ? `<button class="icon-btn" onclick="showCreateEvent()" title="New event">+</button>` : ''}
+        ${state.activeTab === 'chat'     ? `<button class="icon-btn" onclick="showNewChat()" title="New chat">✏️</button>` : ''}
+      </div>
+    </header>
+    <div id="team-switcher" class="team-switcher hidden"></div>`;
+}
+
+function renderTabBar() {
+  const tabs = [
+    { id:'home',     emoji:'🏠', label:'Home'     },
+    { id:'schedule', emoji:'📅', label:'Schedule' },
+    { id:'chat',     emoji:'💬', label:'Chat'     },
+    { id:'profile',  emoji:'👤', label:'Profile'  },
+  ];
+  return `
+    <nav class="tab-bar">
+      ${tabs.map(t => `
+        <button class="tab-btn ${state.activeTab===t.id?'active':''}"
+          onclick="switchTab('${t.id}')">
+          <span class="tab-emoji">${t.emoji}</span>
+          <span class="tab-label">${t.label}</span>
+        </button>`).join('')}
+    </nav>`;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FEED TAB
+// ─────────────────────────────────────────────────────────────────────────────
+function renderFeed() {
+  if (!state.activeTeamId) return renderNoTeam();
+  if (!state.posts.length) return `
+    <div class="empty-state">
+      <div class="empty-emoji">👋</div>
+      <h3>Nothing posted yet</h3>
+      <p>Share news, photos or updates with your team</p>
+      <button class="btn btn-primary btn-sm" onclick="showCreatePost()">Create first post</button>
+    </div>`;
+
+  return state.posts.map(post => {
+    const reactions = Object.entries(post.reactions || {})
+      .filter(([,uids]) => uids.length > 0);
+    const timeAgo = post.createdAt?.toDate ? relativeTime(post.createdAt.toDate()) : 'just now';
+    return `
+      <article class="post-card" data-post-id="${post.id}">
+        <div class="post-author">
+          <div class="avatar">${post.authorName?.charAt(0).toUpperCase() || '?'}</div>
+          <div class="post-meta">
+            <span class="post-author-name">${escHtml(post.authorName || '')}</span>
+            <span class="post-time">${timeAgo}</span>
+          </div>
+          ${post.isPinned ? '<span class="pin-badge">📌 Pinned</span>' : ''}
+        </div>
+        ${post.text ? `<p class="post-text">${escHtml(post.text)}</p>` : ''}
+        <div class="reaction-bar">
+          <div class="reactions-existing">
+            ${reactions.map(([emoji,uids])=>`
+              <button class="reaction-chip ${uids.includes(state.user?.uid)?'mine':''}"
+                onclick="handleReaction('${post.id}','${emoji}')">
+                ${emoji} ${uids.length}
+              </button>`).join('')}
+          </div>
+          <div class="quick-react">
+            ${['👏','❤️','😄','🔥','💪'].map(e=>`
+              <button class="emoji-btn" onclick="handleReaction('${post.id}','${e}')">${e}</button>
+            `).join('')}
+          </div>
+          <div class="post-stats">
+            ${post.commentCount > 0 ? `<span>💬 ${post.commentCount}</span>` : ''}
+            <span>👁 ${post.seenBy?.length || 1}</span>
+          </div>
+        </div>
+      </article>`;
+  }).join('');
+}
+
+async function handleReaction(postId, emoji) {
+  await toggleReaction(postId, emoji);
+}
+window.handleReaction = handleReaction;
+
+function showCreatePost() {
+  showModal(`
+    <h3>New post</h3>
+    <textarea id="post-text" class="input textarea" placeholder="Share something with your team…" rows="4" autofocus></textarea>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="submitPost()">Post</button>
+    </div>`);
+}
+window.showCreatePost = showCreatePost;
+window.submitPost = async function() {
+  const text = document.getElementById('post-text')?.value?.trim();
+  if (!text) { showToast('Write something first','error'); return; }
+  closeModal();
+  await createPost(text);
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SCHEDULE TAB
+// ─────────────────────────────────────────────────────────────────────────────
+function renderSchedule() {
+  if (!state.activeTeamId) return renderNoTeam();
+  if (!state.events.length) return `
+    <div class="empty-state">
+      <div class="empty-emoji">📅</div>
+      <h3>No upcoming events</h3>
+      <p>Create the first event for your team</p>
+      <button class="btn btn-primary btn-sm" onclick="showCreateEvent()">Create event</button>
+    </div>`;
+
+  const now = new Date();
+  const upcoming = state.events.filter(e => e.startsAt?.toDate?.() >= now || !e.startsAt);
+  const past     = state.events.filter(e => e.startsAt?.toDate?.() < now && e.startsAt);
+
+  const renderEventCard = (ev) => {
+    const d = ev.startsAt?.toDate?.() || new Date();
+    const myRsvp = state.rsvps[ev.id];
+    const isToday = d.toDateString() === now.toDateString();
+    const typeEmoji = {practice:'🏃',game:'⚽',other:'📅'}[ev.type] || '📅';
+    return `
+      <div class="event-card ${isToday?'today':''}" onclick="showEventDetail('${ev.id}')">
+        <div class="event-date">
+          <span class="event-month">${d.toLocaleDateString('en-GB',{month:'short'})}</span>
+          <span class="event-day">${d.getDate()}</span>
+        </div>
+        <div class="event-info">
+          <div class="event-title-row">
+            <span class="event-title">${escHtml(ev.title)}</span>
+            <span class="event-type-badge">${ev.type||'event'}</span>
+          </div>
+          <span class="event-time">${d.toLocaleDateString('en-GB',{weekday:'short'})} · ${d.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})}</span>
+          ${ev.location ? `<span class="event-location">📍 ${escHtml(ev.location)}</span>` : ''}
+        </div>
+        <div class="event-rsvp-status">
+          ${myRsvp === 'yes'   ? '<span class="rsvp-dot going">✅</span>'   :
+            myRsvp === 'no'    ? '<span class="rsvp-dot no">❌</span>'      :
+            myRsvp === 'maybe' ? '<span class="rsvp-dot maybe">🤔</span>'  :
+            '<span class="rsvp-dot none">—</span>'}
+        </div>
+      </div>`;
+  };
+
+  return `
+    ${upcoming.length ? `
+      <div class="section-label">Upcoming</div>
+      ${upcoming.map(renderEventCard).join('')}` : ''}
+    ${past.length ? `
+      <div class="section-label">Past</div>
+      ${past.map(renderEventCard).join('')}` : ''}`;
+}
+
+function showCreateEvent() {
+  const now = new Date();
+  const tomorrow = new Date(now.getTime() + 86400000);
+  const dateStr  = tomorrow.toISOString().slice(0,16);
+  showModal(`
+    <h3>New event</h3>
+    <div class="type-selector">
+      ${['practice','game','other'].map(t=>`
+        <button class="type-btn ${t==='practice'?'active':''}" data-type="${t}"
+          onclick="selectType(this,'${t}')">${{practice:'🏃 Practice',game:'⚽ Game',other:'📅 Other'}[t]}</button>
+      `).join('')}
+    </div>
+    <input id="ev-title" class="input" placeholder="Event title" autofocus/>
+    <input id="ev-date"  class="input" type="datetime-local" value="${dateStr}"/>
+    <input id="ev-loc"   class="input" placeholder="Location (optional)"/>
+    <textarea id="ev-desc" class="input textarea" placeholder="Notes (optional)" rows="2"></textarea>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="submitEvent()">Save event</button>
+    </div>`);
+}
+window.showCreateEvent = showCreateEvent;
+window.selectType = function(el, type) {
+  document.querySelectorAll('.type-btn').forEach(b => b.classList.remove('active'));
+  el.classList.add('active');
+  el.dataset.selected = type;
+};
+window.submitEvent = async function() {
+  const title = document.getElementById('ev-title')?.value?.trim();
+  const dateVal = document.getElementById('ev-date')?.value;
+  const loc   = document.getElementById('ev-loc')?.value?.trim();
+  const desc  = document.getElementById('ev-desc')?.value?.trim();
+  const typeEl = document.querySelector('.type-btn.active');
+  const type = typeEl?.dataset.type || 'practice';
+  if (!title) { showToast('Add a title','error'); return; }
+  if (!dateVal){ showToast('Pick a date','error'); return; }
+  closeModal();
+  await createEvent({
+    title, type,
+    startsAt: Timestamp.fromDate(new Date(dateVal)),
+    endsAt: null,
+    location: loc || null,
+    description: desc || null,
+  });
+};
+
+async function showEventDetail(eventId) {
+  const ev = state.events.find(e => e.id === eventId);
+  if (!ev) return;
+  const d = ev.startsAt?.toDate?.() || new Date();
+  const rsvpList = await loadRSVPs(eventId);
+  const counts = { yes:0, no:0, maybe:0 };
+  rsvpList.forEach(r => counts[r.status] = (counts[r.status]||0) + 1);
+  const myRsvp = rsvpList.find(r => r.userId === state.user?.uid)?.status;
+  if (myRsvp) state.rsvps[eventId] = myRsvp;
+
+  showModal(`
+    <div class="event-detail">
+      <h3>${escHtml(ev.title)}</h3>
+      <div class="event-detail-meta">
+        <div class="detail-row">📅 ${d.toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long',year:'numeric'})}</div>
+        <div class="detail-row">🕐 ${d.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})}</div>
+        ${ev.location ? `<div class="detail-row">📍 ${escHtml(ev.location)}</div>` : ''}
+        ${ev.description ? `<div class="detail-row">📝 ${escHtml(ev.description)}</div>` : ''}
+      </div>
+      <div class="rsvp-counts">
+        <div class="rsvp-count going">✅ ${counts.yes}</div>
+        <div class="rsvp-count maybe">🤔 ${counts.maybe}</div>
+        <div class="rsvp-count no">❌ ${counts.no}</div>
+      </div>
+      <div class="rsvp-buttons">
+        <button class="btn rsvp-btn ${myRsvp==='yes'?'rsvp-active-yes':''}"
+          onclick="handleRSVP('${eventId}','yes')">✅ Going</button>
+        <button class="btn rsvp-btn ${myRsvp==='maybe'?'rsvp-active-maybe':''}"
+          onclick="handleRSVP('${eventId}','maybe')">🤔 Maybe</button>
+        <button class="btn rsvp-btn ${myRsvp==='no'?'rsvp-active-no':''}"
+          onclick="handleRSVP('${eventId}','no')">❌ Can't go</button>
+      </div>
+      ${rsvpList.length ? `
+        <div class="rsvp-list">
+          ${rsvpList.map(r=>`
+            <div class="rsvp-row">
+              <div class="avatar avatar-sm">${r.displayName?.charAt(0).toUpperCase()||'?'}</div>
+              <span>${escHtml(r.displayName)}</span>
+              <span class="rsvp-status-icon">${r.status==='yes'?'✅':r.status==='no'?'❌':'🤔'}</span>
+            </div>`).join('')}
+        </div>` : ''}
+      <button class="btn btn-ghost" onclick="closeModal()" style="margin-top:12px">Close</button>
+    </div>`);
+}
+window.handleRSVP = async function(eventId, status) {
+  closeModal();
+  await setRSVP(eventId, status);
+  renderApp();
+};
+window.showEventDetail = showEventDetail;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CHAT TAB
+// ─────────────────────────────────────────────────────────────────────────────
+function renderChatList() {
+  if (!state.activeTeamId) return renderNoTeam();
+
+  const displayChats = state.chats.length ? state.chats : [
+    { id: `${state.activeTeamId}_main`,
+      name: state.teams.find(t=>t.id===state.activeTeamId)?.name || 'Team Chat',
+      type: 'team_main', lastMessage: null }
+  ];
+
+  return `
+    <div class="chat-list">
+      ${displayChats.map(chat => `
+        <div class="chat-row" onclick="openChat('${chat.id}', '${escAttr(chat.name||'Chat')}')">
+          <div class="chat-icon">
+            ${{team_main:'💬',team_coaches:'📋',group:'👥',dm:'💙'}[chat.type]||'💬'}
+          </div>
+          <div class="chat-info">
+            <div class="chat-name">${escHtml(chat.name||'Chat')}</div>
+            <div class="chat-preview">
+              ${chat.lastMessage?.text ? escHtml(chat.lastMessage.text) : 'No messages yet'}
+            </div>
+          </div>
+          <span class="chat-chevron">›</span>
+        </div>`).join('')}
+    </div>`;
+}
+
+async function bootstrapMainChat(team) {
+  const chatId = `${team.id}_main`;
+  const chatRef = doc(db,'chats',chatId);
+  const snap = await getDoc(chatRef);
+  if (!snap.exists()) {
+    await setDoc(chatRef, {
+      type: 'team_main', teamId: team.id,
+      name: team.name,
+      memberIds: state.members.map(m=>m.userId).filter(Boolean),
+      createdBy: state.user?.uid,
+      createdAt: serverTimestamp(),
+      lastMessage: null,
+    });
+  }
+  if (!state.chats.find(c => c.id === chatId)) {
+    state.chats = [...state.chats, { id: chatId, name: team.name, type: 'team_main', lastMessage: null }];
+  }
+}
+
+window.openChat = function(chatId, chatName) {
+  state.activeChatId = chatId;
+  loadChat(chatId);
+  // Replace full root so chat room gets its own scroll context
+  document.getElementById('root').innerHTML = `
+    <div class="app-shell" style="height:100dvh;display:flex;flex-direction:column;overflow:hidden">
+      <div class="chat-room-header" style="padding-top:calc(var(--safe-top) + 10px);flex-shrink:0;display:flex;align-items:center;gap:12px;padding-left:16px;padding-right:16px;padding-bottom:12px;background:var(--bg);border-bottom:1px solid var(--border)">
+        <button class="back-btn-inline" onclick="switchTab('chat')">← Back</button>
+        <span class="chat-room-name">${escHtml(chatName)}</span>
+      </div>
+      <div id="messages-list" class="messages-list" style="flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px;min-height:0">
+        <div class="loading-msgs">Loading…</div>
+      </div>
+      <div class="message-input-bar">
+        <input id="msg-input" class="input msg-input" placeholder="Message…"
+          onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendMsg()}"/>
+        <button class="send-btn" onclick="sendMsg()">↑</button>
+      </div>
+    </div>`;
+  // Re-inject modal overlay since we replaced root
+  if (!document.getElementById('modal-overlay')) {
+    const mo = document.createElement('div');
+    mo.id = 'modal-overlay';
+    mo.className = 'hidden';
+    mo.innerHTML = '<div id="modal-box"></div>';
+    document.body.appendChild(mo);
+  }
+};
+
+// renderChatRoomShell removed — openChat now builds the chat UI inline
+
+function renderChatRoom() {
+  const list = document.getElementById('messages-list');
+  if (!list) return;
+  if (!state.messages.length) {
+    list.innerHTML = '<div class="empty-msgs">No messages yet. Say hi! 👋</div>';
+    return;
+  }
+  list.innerHTML = state.messages.map(msg => {
+    const isMe = msg.senderId === state.user?.uid;
+    const time = msg.sentAt?.toDate?.() ? msg.sentAt.toDate().toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'}) : '';
+    return `
+      <div class="msg-wrapper ${isMe?'me':'them'}">
+        ${!isMe ? `<div class="avatar avatar-sm msg-avatar">${(msg.senderName||'?').charAt(0).toUpperCase()}</div>` : ''}
+        <div class="msg-bubble ${isMe?'bubble-me':'bubble-them'}">
+          ${!isMe ? `<div class="msg-sender">${escHtml(msg.senderName||'')}</div>` : ''}
+          <div class="msg-text">${escHtml(msg.text||'')}</div>
+          <div class="msg-time">${time}${isMe ? (msg.readBy?.length>1?' ✓✓':' ✓') : ''}</div>
+        </div>
+      </div>`;
+  }).join('');
+  list.scrollTop = list.scrollHeight;
+}
+
+window.sendMsg = async function() {
+  const input = document.getElementById('msg-input');
+  const text = input?.value?.trim();
+  if (!text) return;
+  input.value = '';
+  await sendMessage(text);
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PROFILE TAB
+// ─────────────────────────────────────────────────────────────────────────────
+function renderProfile() {
+  const profile = state.profile;
+  const myRole = state.members.find(m => m.userId === state.user?.uid)?.role || 'member';
+  const team = state.teams.find(t => t.id === state.activeTeamId);
+  return `
+    <div class="profile-page">
+      <div class="profile-card">
+        <div class="profile-avatar">${profile?.displayName?.charAt(0).toUpperCase() || '?'}</div>
+        <div class="profile-name">${escHtml(profile?.displayName || '')}</div>
+        <div class="profile-email">${escHtml(state.user?.email || state.user?.phoneNumber || '')}</div>
+        <span class="role-badge role-${myRole}">${myRole}</span>
+      </div>
+
+      <div class="section-label">My Teams</div>
+      ${state.teams.map(t => `
+        <div class="settings-row" onclick="switchTeam('${t.id}')">
+          <div class="settings-row-icon">${t.name.charAt(0).toUpperCase()}</div>
+          <div class="settings-row-text">
+            <div class="settings-row-label">${escHtml(t.name)}</div>
+            <div class="settings-row-sub">${t.sport || ''}${t.isPro?' · Pro':''}</div>
+          </div>
+          ${t.id === state.activeTeamId ? '<span class="check-active">✓</span>' : '<span class="settings-row-arrow">›</span>'}
+        </div>`).join('')}
+      <div class="settings-row" onclick="showCreateTeam()">
+        <div class="settings-row-icon">+</div>
+        <div class="settings-row-text"><div class="settings-row-label">Create team</div></div>
+      </div>
+      <div class="settings-row" onclick="showJoinTeam()">
+        <div class="settings-row-icon">🔗</div>
+        <div class="settings-row-text"><div class="settings-row-label">Join team</div></div>
+      </div>
+
+      ${team && state.members.find(m=>m.userId===state.user?.uid&&m.role==='admin') ? `
+        <div class="section-label">Team Settings</div>
+        <div class="settings-row" onclick="showInviteCode()">
+          <div class="settings-row-icon">📋</div>
+          <div class="settings-row-text"><div class="settings-row-label">Invite code</div></div>
+          <span class="settings-row-arrow">›</span>
+        </div>
+        <div class="settings-row" onclick="showMembers()">
+          <div class="settings-row-icon">👥</div>
+          <div class="settings-row-text"><div class="settings-row-label">Members (${state.members.length})</div></div>
+          <span class="settings-row-arrow">›</span>
+        </div>` : ''}
+
+      <div class="section-label">Account</div>
+      <div class="settings-row danger" onclick="handleSignOut()">
+        <div class="settings-row-icon">🚪</div>
+        <div class="settings-row-text"><div class="settings-row-label">Sign out</div></div>
+      </div>
+    </div>`;
+}
+
+function showCreateTeam() {
+  const sports = ['Football','Basketball','Hockey','Rugby','Netball','Cricket','Tennis','Swimming','Other'];
+  showModal(`
+    <h3>Create a team</h3>
+    <input id="team-name" class="input" placeholder="Team name" autofocus/>
+    <div class="sport-grid">
+      ${sports.map(s=>`<button class="sport-btn" data-sport="${s}"
+        onclick="selectSport(this,'${s}')">${s}</button>`).join('')}
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="submitCreateTeam()">Create</button>
+    </div>`);
+}
+window.showCreateTeam = showCreateTeam;
+window.selectSport = function(el, sport) {
+  document.querySelectorAll('.sport-btn').forEach(b=>b.classList.remove('active'));
+  el.classList.add('active');
+};
+window.submitCreateTeam = async function() {
+  const name = document.getElementById('team-name')?.value?.trim();
+  const sportEl = document.querySelector('.sport-btn.active');
+  const sport = sportEl?.dataset.sport || 'Football';
+  if (!name) { showToast('Enter team name','error'); return; }
+  closeModal();
+  await createTeam(name, sport);
+};
+
+function showJoinTeam() {
+  showModal(`
+    <h3>Join a team</h3>
+    <input id="join-code" class="input code-input" placeholder="ABC123" maxlength="6" autofocus
+      style="text-transform:uppercase;letter-spacing:.2em;font-size:1.4rem;text-align:center"/>
+    <div class="role-options">
+      ${[{r:'player',l:'Player',e:'⚽'},{r:'parent',l:'Parent',e:'👨‍👧'},{r:'coach',l:'Coach',e:'📋'}].map(o=>`
+        <button class="role-opt-btn ${o.r==='player'?'active':''}" data-role="${o.r}"
+          onclick="selectRole(this,'${o.r}')">${o.e} ${o.l}</button>
+      `).join('')}
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="submitJoinTeam()">Join</button>
+    </div>`);
+}
+window.showJoinTeam = showJoinTeam;
+window.selectRole = function(el, role) {
+  document.querySelectorAll('.role-opt-btn').forEach(b=>b.classList.remove('active'));
+  el.classList.add('active');
+};
+window.submitJoinTeam = async function() {
+  const code = document.getElementById('join-code')?.value?.trim().toUpperCase();
+  const roleEl = document.querySelector('.role-opt-btn.active');
+  const role = roleEl?.dataset.role || 'player';
+  if (!code || code.length < 6) { showToast('Enter 6-digit code','error'); return; }
+  closeModal();
+  try {
+    await joinTeam(code, role);
+  } catch(e) { showToast(e.message,'error'); }
+};
+
+async function showInviteCode() {
+  const team = state.teams.find(t => t.id === state.activeTeamId);
+  const code = team?.inviteCode || '------';
+  showModal(`
+    <h3>Invite members</h3>
+    <p style="color:var(--muted);font-size:.9rem">Share this code with players, coaches and parents.</p>
+    <div class="invite-code-display">${code}</div>
+    <button class="btn btn-primary" onclick="copyCode('${code}')">Copy code</button>
+    <button class="btn btn-ghost" onclick="closeModal()" style="margin-top:8px">Done</button>`);
+}
+window.showInviteCode = showInviteCode;
+window.copyCode = function(code) {
+  navigator.clipboard?.writeText(code).then(()=>showToast('Copied! 📋')).catch(()=>{
+    showToast(code);
+  });
+};
+
+function showMembers() {
+  const roleColors = {admin:'#a78bfa',coach:'#60a5fa',player:'#34d399',parent:'#fb923c'};
+  showModal(`
+    <h3>Team members (${state.members.length})</h3>
+    <div class="members-list">
+      ${state.members.map(m=>`
+        <div class="member-row">
+          <div class="avatar">${(m.displayName||'?').charAt(0).toUpperCase()}</div>
+          <div class="member-info">
+            <div class="member-name">${escHtml(m.displayName||'')}</div>
+            <span class="role-badge" style="background:${roleColors[m.role]||'#6b7280'}22;color:${roleColors[m.role]||'#6b7280'}">${m.role}</span>
+          </div>
+          ${m.userId===state.user?.uid?'<span style="font-size:.75rem;color:var(--muted)">(you)</span>':''}
+        </div>`).join('')}
+    </div>
+    <button class="btn btn-ghost" onclick="closeModal()" style="margin-top:12px">Close</button>`);
+}
+window.showMembers = showMembers;
+
+window.switchTeam = async function(teamId) {
+  if (teamId === state.activeTeamId) return;
+  state.activeTeamId = teamId;
+  await loadTeamData(teamId);
+  renderApp();
+};
+
+async function handleSignOut() {
+  state.unsubs.forEach(u=>u());
+  state.unsubs = [];
+  await signOut(auth);
+}
+window.handleSignOut = handleSignOut;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// NO TEAM STATE
+// ─────────────────────────────────────────────────────────────────────────────
+function renderNoTeam() {
+  return `
+    <div class="empty-state">
+      <div class="empty-emoji">🏅</div>
+      <h3>No team yet</h3>
+      <p>Create a new team or join an existing one with an invite code.</p>
+      <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap">
+        <button class="btn btn-primary btn-sm" onclick="showCreateTeam()">Create team</button>
+        <button class="btn btn-secondary btn-sm" onclick="showJoinTeam()">Join team</button>
+      </div>
+    </div>`;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// TEAM SWITCHER
+// ─────────────────────────────────────────────────────────────────────────────
+// Stable reference needed so removeEventListener matches the same function
+const closeSwitcherOutside = (e) => {
+  if (!e.target.closest('#team-switcher') && !e.target.closest('.header-team')) {
+    window.closeSwitcher();
+  }
+};
+
+window.toggleTeamSwitcher = function() {
+  const el = document.getElementById('team-switcher');
+  if (!el || state.teams.length <= 1) return;
+  if (el.classList.contains('hidden')) {
+    el.classList.remove('hidden');
+    el.innerHTML = state.teams.map(t=>`
+      <div class="switcher-row ${t.id===state.activeTeamId?'active':''}"
+        onclick="switchTeam('${t.id}');closeSwitcher()">
+        <div class="switcher-avatar">${t.name.charAt(0).toUpperCase()}</div>
+        <div>
+          <div style="font-weight:600">${escHtml(t.name)}</div>
+          <div style="font-size:.75rem;color:var(--muted)">${t.sport||''}${t.isPro?' · PRO':''}</div>
+        </div>
+        ${t.id===state.activeTeamId?'<span style="color:var(--primary)">✓</span>':''}
+      </div>`).join('');
+    setTimeout(()=>document.addEventListener('click', closeSwitcherOutside), 10);
+  } else {
+    window.closeSwitcher();
+  }
+};
+window.closeSwitcher = function() {
+  document.getElementById('team-switcher')?.classList.add('hidden');
+  document.removeEventListener('click', closeSwitcherOutside);
+};
+window.showNewChat = function() {
+  showModal(`
+    <h3>New message</h3>
+    <p style="color:var(--muted);font-size:.9rem">Select a team member to message directly.</p>
+    <div style="max-height:260px;overflow-y:auto">
+      ${state.members.filter(m=>m.userId!==state.user?.uid).map(m=>`
+        <div class="member-row" style="cursor:pointer" onclick="startDM('${m.userId}','${escAttr(m.displayName)}')">
+          <div class="avatar">${m.displayName?.charAt(0).toUpperCase()||'?'}</div>
+          <div class="member-name">${escHtml(m.displayName||'')}</div>
+        </div>`).join('')}
+    </div>
+    <button class="btn btn-ghost" onclick="closeModal()" style="margin-top:12px">Cancel</button>`);
+};
+window.startDM = async function(otherUid, otherName) {
+  closeModal();
+  const ids = [state.user.uid, otherUid].sort();
+  const chatId = ids.join('_dm_');
+  const chatRef = doc(db,'chats',chatId);
+  const snap = await getDoc(chatRef);
+  if (!snap.exists()) {
+    await setDoc(chatRef, {
+      type:'dm', teamId: state.activeTeamId||null,
+      name: otherName, memberIds: ids,
+      createdBy: state.user.uid,
+      createdAt: serverTimestamp(), lastMessage: null,
+    });
+  }
+  openChat(chatId, otherName);
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// UI HELPERS
+// ─────────────────────────────────────────────────────────────────────────────
+function showModal(html) {
+  const overlay = document.getElementById('modal-overlay');
+  const box     = document.getElementById('modal-box');
+  box.innerHTML = html;
+  overlay.classList.remove('hidden');
+}
+function closeModal() {
+  document.getElementById('modal-overlay')?.classList.add('hidden');
+}
+window.closeModal = closeModal;
+
+function showToast(msg, type='success') {
+  let toast = document.getElementById('toast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'toast';
+    document.body.appendChild(toast);
+  }
+  toast.textContent = msg;
+  toast.className = `toast toast-${type} show`;
+  setTimeout(() => toast.classList.remove('show'), 3000);
+}
+
+window.switchTab = async function(tab) {
+  state.activeTab = tab;
+  if (tab === 'chat' && state.activeTeamId && state.user) {
+    // Fetch real chats from Firestore
+    try {
+      const snap = await getDocs(
+        query(collection(db,'chats'),
+              where('memberIds','array-contains', state.user.uid))
+      );
+      state.chats = snap.docs.map(d=>({id:d.id,...d.data()}));
+    } catch(e) { console.warn('chats fetch:', e); }
+
+    // Bootstrap main team chat if it doesn't exist yet
+    const team = state.teams.find(t => t.id === state.activeTeamId);
+    if (team) {
+      const mainChatId = `${state.activeTeamId}_main`;
+      if (!state.chats.find(c => c.id === mainChatId)) {
+        await bootstrapMainChat(team);
+        // Re-fetch after bootstrap
+        const snap2 = await getDocs(
+          query(collection(db,'chats'),
+                where('memberIds','array-contains', state.user.uid))
+        );
+        state.chats = snap2.docs.map(d=>({id:d.id,...d.data()}));
+      }
+    }
+  }
+  renderApp();
+};
+
+function attachHandlers() {
+  // No-op: modal close is handled via one-time delegation set up at boot
+}
+
+// One-time modal close handler (set up once, not on every render)
+document.addEventListener('click', function(e) {
+  const overlay = document.getElementById('modal-overlay');
+  if (overlay && e.target === overlay) closeModal();
+});
+
+function relativeTime(date) {
+  const diff = (Date.now() - date.getTime()) / 1000;
+  if (diff < 60)  return 'just now';
+  if (diff < 3600) return `${Math.floor(diff/60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff/3600)}h ago`;
+  return `${Math.floor(diff/86400)}d ago`;
+}
+
+function escHtml(str) {
+  return String(str||'')
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function escAttr(str) {
+  return String(str||'').replace(/'/g,"\\'").replace(/"/g,'&quot;');
+}
+
+// Boot is driven by onAuthStateChanged above — no manual render() needed here
+</script>
+
+<style>
+/* ─────────────────────────────────────────────────────────────────────────────
+   DESIGN SYSTEM
+   Aesthetic: Premium dark pitch — deep blacks, electric blue accents,
+   sharp typography. Feels like a pro sports app, not a generic dashboard.
+───────────────────────────────────────────────────────────────────────────── */
+:root {
+  --bg:          #0a0a0f;
+  --bg2:         #12121a;
+  --bg3:         #1a1a26;
+  --border:      #ffffff12;
+  --border2:     #ffffff1e;
+  --text:        #f0f0f5;
+  --text2:       #a0a0b8;
+  --muted:       #606078;
+  --primary:     #3b82f6;
+  --primary-glow:#3b82f640;
+  --primary-dark:#2563eb;
+  --success:     #10b981;
+  --warning:     #f59e0b;
+  --danger:      #ef4444;
+  --radius:      14px;
+  --radius-sm:   8px;
+  --radius-lg:   20px;
+  --font-display:'Syne', sans-serif;
+  --font-body:   'DM Sans', sans-serif;
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-top:    env(safe-area-inset-top, 0px);
+}
+
+*, *::before, *::after { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+
+html, body {
+  height:100%;
+  background:var(--bg);
+  color:var(--text);
+  font-family:var(--font-body);
+  font-size:16px;
+  line-height:1.5;
+  -webkit-font-smoothing:antialiased;
+  overscroll-behavior:none;
+}
+
+#root {
+  height:100dvh;
+  overflow-y:auto;
+  overflow-x:hidden;
+  display:flex;
+  flex-direction:column;
+}
+
+/* ── Scrollbar ── */
+::-webkit-scrollbar { width:4px; }
+::-webkit-scrollbar-track { background:transparent; }
+::-webkit-scrollbar-thumb { background:var(--border2); border-radius:4px; }
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   AUTH SCREENS
+───────────────────────────────────────────────────────────────────────────── */
+.auth-screen {
+  min-height:100dvh;
+  display:flex;
+  flex-direction:column;
+  justify-content:center;
+  padding:40px 28px max(40px, calc(var(--safe-bottom) + 20px));
+  max-width:420px;
+  margin:0 auto;
+  width:100%;
+  gap:20px;
+  position:relative;
+  overflow-y:auto;
+}
+
+.auth-hero {
+  text-align:center;
+  margin-bottom:8px;
+}
+
+.logo-mark {
+  font-size:56px;
+  line-height:1;
+  margin-bottom:16px;
+  display:block;
+  filter:drop-shadow(0 0 24px var(--primary));
+  animation:pulse-glow 3s ease-in-out infinite;
+}
+
+@keyframes pulse-glow {
+  0%,100% { filter:drop-shadow(0 0 20px var(--primary)); }
+  50%      { filter:drop-shadow(0 0 40px #60a5fa); }
+}
+
+.brand-name {
+  font-family:var(--font-display);
+  font-size:2.8rem;
+  font-weight:800;
+  letter-spacing:-1px;
+  background:linear-gradient(135deg, #f0f0f5 0%, var(--primary) 100%);
+  -webkit-background-clip:text;
+  -webkit-text-fill-color:transparent;
+  background-clip:text;
+}
+
+.brand-tagline {
+  color:var(--text2);
+  font-size:1.05rem;
+  margin-top:6px;
+}
+
+.auth-features {
+  display:flex;
+  flex-wrap:wrap;
+  gap:8px;
+  justify-content:center;
+}
+
+.feature-pill {
+  background:var(--bg3);
+  border:1px solid var(--border2);
+  padding:6px 14px;
+  border-radius:100px;
+  font-size:.85rem;
+  color:var(--text2);
+}
+
+.auth-actions { display:flex; flex-direction:column; gap:10px; }
+
+.auth-form-header { text-align:left; }
+.auth-form-header h2 {
+  font-family:var(--font-display);
+  font-size:1.7rem; font-weight:800;
+  margin-bottom:4px;
+}
+.auth-form-header p { color:var(--text2); font-size:.9rem; }
+
+.check-email {
+  text-align:center;
+  display:flex; flex-direction:column;
+  align-items:center; gap:16px;
+}
+.big-emoji { font-size:64px; }
+.check-email h2 { font-family:var(--font-display); font-size:1.6rem; }
+.check-email p  { color:var(--text2); }
+
+.back-btn {
+  background:none; border:none;
+  color:var(--primary); cursor:pointer;
+  font-size:.9rem; font-family:var(--font-body);
+  text-align:left; padding:0;
+  align-self:flex-start;
+}
+
+.divider {
+  display:flex; align-items:center; gap:12px;
+  color:var(--muted); font-size:.8rem;
+}
+.divider::before, .divider::after {
+  content:''; flex:1; height:1px; background:var(--border);
+}
+
+/* OTP Grid */
+.otp-grid {
+  display:grid;
+  grid-template-columns:repeat(6,1fr);
+  gap:8px;
+}
+.otp-input {
+  background:var(--bg3); border:2px solid var(--border2);
+  border-radius:var(--radius-sm);
+  color:var(--text); font-size:1.4rem; font-weight:700;
+  text-align:center; padding:12px 4px;
+  outline:none; width:100%;
+  transition:border-color .15s;
+}
+.otp-input:focus { border-color:var(--primary); }
+
+/* Avatar picker */
+.avatar-picker {
+  display:flex; justify-content:center;
+  cursor:pointer;
+}
+.avatar-placeholder {
+  width:88px; height:88px;
+  border-radius:50%;
+  background:var(--bg3);
+  border:2px dashed var(--border2);
+  display:flex; flex-direction:column;
+  align-items:center; justify-content:center;
+  font-size:1.4rem; color:var(--muted);
+  gap:2px; transition:border-color .2s;
+}
+.avatar-placeholder:hover { border-color:var(--primary); }
+.avatar-placeholder small { font-size:.65rem; }
+
+.legal-note { font-size:.75rem; color:var(--muted); text-align:center; }
+.legal-note a { color:var(--primary); text-decoration:none; }
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   FORM ELEMENTS
+───────────────────────────────────────────────────────────────────────────── */
+.form-group { display:flex; flex-direction:column; gap:6px; }
+
+.input {
+  width:100%;
+  background:var(--bg3);
+  border:1.5px solid var(--border2);
+  border-radius:var(--radius);
+  color:var(--text);
+  font-family:var(--font-body);
+  font-size:.95rem;
+  padding:13px 16px;
+  outline:none;
+  transition:border-color .15s, box-shadow .15s;
+  -webkit-appearance:none;
+}
+.input:focus {
+  border-color:var(--primary);
+  box-shadow:0 0 0 3px var(--primary-glow);
+}
+.input::placeholder { color:var(--muted); }
+.textarea { resize:vertical; min-height:90px; }
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   BUTTONS
+───────────────────────────────────────────────────────────────────────────── */
+.btn {
+  border:none; border-radius:var(--radius);
+  cursor:pointer; font-family:var(--font-body);
+  font-size:.95rem; font-weight:600;
+  padding:14px 20px;
+  transition:opacity .15s, transform .1s, box-shadow .15s;
+  display:flex; align-items:center; justify-content:center;
+  gap:8px; width:100%;
+  -webkit-appearance:none;
+}
+.btn:active { transform:scale(.97); }
+.btn:disabled { opacity:.45; cursor:not-allowed; }
+
+.btn-primary {
+  background:var(--primary);
+  color:#fff;
+  box-shadow:0 4px 24px #3b82f640;
+}
+.btn-primary:hover:not(:disabled) {
+  box-shadow:0 6px 32px #3b82f660;
+}
+.btn-secondary {
+  background:var(--bg3);
+  border:1.5px solid var(--border2);
+  color:var(--text);
+}
+.btn-ghost {
+  background:transparent;
+  color:var(--text2);
+  border:1.5px solid var(--border);
+}
+.btn-sm { padding:10px 18px; font-size:.875rem; width:auto; }
+.icon-btn {
+  background:none; border:none; cursor:pointer;
+  font-size:1.2rem; padding:6px; border-radius:var(--radius-sm);
+  color:var(--text2); transition:background .15s;
+}
+.icon-btn:hover { background:var(--bg3); }
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   APP SHELL
+───────────────────────────────────────────────────────────────────────────── */
+.app-shell {
+  display:flex; flex-direction:column;
+  height:100dvh; overflow:hidden;
+  position:relative;
+}
+
+.app-header {
+  display:flex; align-items:center;
+  justify-content:space-between;
+  padding:calc(var(--safe-top) + 10px) 16px 10px;
+  background:var(--bg);
+  border-bottom:1px solid var(--border);
+  flex-shrink:0;
+  position:relative;
+  z-index:10;
+}
+.header-team {
+  display:flex; align-items:center; gap:10px;
+  cursor:pointer; padding:4px 8px; border-radius:var(--radius-sm);
+  transition:background .15s;
+}
+.header-team:hover { background:var(--bg3); }
+.team-avatar-sm {
+  width:34px; height:34px;
+  background:linear-gradient(135deg,var(--primary),var(--primary-dark));
+  border-radius:var(--radius-sm); display:flex;
+  align-items:center; justify-content:center;
+  font-weight:800; font-size:.9rem; color:#fff;
+  flex-shrink:0;
+}
+.header-team-info { display:flex; flex-direction:column; }
+.header-team-name { font-weight:700; font-size:.95rem; line-height:1.2; }
+.header-switch { font-size:.7rem; color:var(--muted); }
+.header-actions { display:flex; gap:4px; }
+.pro-badge {
+  background:linear-gradient(135deg,#f59e0b,#d97706);
+  color:#fff; font-size:.65rem; font-weight:800;
+  padding:2px 7px; border-radius:100px;
+  letter-spacing:.05em;
+}
+
+/* Team switcher dropdown */
+.team-switcher {
+  position:absolute; top:calc(var(--safe-top) + 58px); left:12px;
+  background:var(--bg2); border:1px solid var(--border2);
+  border-radius:var(--radius-lg); overflow:hidden;
+  z-index:100; min-width:220px;
+  box-shadow:0 20px 60px #00000080;
+  animation:fadeSlideDown .15s ease;
+}
+.team-switcher.hidden { display:none; }
+.switcher-row {
+  display:flex; align-items:center; gap:12px;
+  padding:12px 16px; cursor:pointer;
+  transition:background .1s;
+}
+.switcher-row:hover { background:var(--bg3); }
+.switcher-row.active { background:var(--primary-glow); }
+.switcher-avatar {
+  width:36px; height:36px;
+  background:var(--primary); border-radius:var(--radius-sm);
+  display:flex; align-items:center; justify-content:center;
+  font-weight:800; color:#fff; font-size:.9rem;
+}
+
+@keyframes fadeSlideDown {
+  from { opacity:0; transform:translateY(-8px); }
+  to   { opacity:1; transform:translateY(0); }
+}
+
+.app-main {
+  flex:1; overflow-y:auto; overflow-x:hidden;
+  padding-bottom:8px;
+  -webkit-overflow-scrolling:touch;
+  scroll-behavior:smooth;
+  min-height:0; /* critical for flex children to scroll */
+}
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   TAB BAR
+───────────────────────────────────────────────────────────────────────────── */
+.tab-bar {
+  display:grid; grid-template-columns:repeat(4,1fr);
+  background:var(--bg); border-top:1px solid var(--border);
+  padding-bottom:calc(var(--safe-bottom) + 4px);
+  flex-shrink:0;
+  z-index:50;
+}
+.tab-btn {
+  background:none; border:none;
+  display:flex; flex-direction:column;
+  align-items:center; justify-content:center;
+  padding:10px 4px 6px;
+  cursor:pointer; gap:3px;
+  position:relative;
+  transition:opacity .15s;
+}
+.tab-btn:active { opacity:.7; }
+.tab-emoji { font-size:1.35rem; transition:transform .15s; }
+.tab-btn.active .tab-emoji { transform:scale(1.1); }
+.tab-label {
+  font-size:.65rem; font-weight:600; color:var(--muted);
+  transition:color .15s;
+}
+.tab-btn.active .tab-label { color:var(--primary); }
+.tab-btn.active::before {
+  content:'';
+  position:absolute; top:0; left:50%; transform:translateX(-50%);
+  width:20px; height:2.5px;
+  background:var(--primary); border-radius:0 0 3px 3px;
+}
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   FEED / POSTS
+───────────────────────────────────────────────────────────────────────────── */
+.post-card {
+  background:var(--bg2);
+  border-bottom:1px solid var(--border);
+  padding:16px;
+  animation:fadeIn .2s ease;
+}
+.post-author {
+  display:flex; align-items:center; gap:10px; margin-bottom:10px;
+}
+.avatar {
+  width:40px; height:40px; border-radius:50%;
+  background:linear-gradient(135deg,var(--primary),var(--primary-dark));
+  display:flex; align-items:center; justify-content:center;
+  font-weight:800; color:#fff; font-size:.95rem;
+  flex-shrink:0;
+}
+.avatar-sm { width:30px; height:30px; font-size:.75rem; }
+.post-meta { flex:1; }
+.post-author-name { font-weight:600; font-size:.9rem; display:block; }
+.post-time { font-size:.75rem; color:var(--muted); }
+.pin-badge { font-size:.72rem; color:var(--warning); }
+.post-text { font-size:.93rem; line-height:1.6; color:var(--text); margin-bottom:12px; }
+.reaction-bar {
+  display:flex; flex-wrap:wrap; align-items:center;
+  gap:8px; padding-top:8px;
+  border-top:1px solid var(--border);
+}
+.reactions-existing { display:flex; flex-wrap:wrap; gap:6px; flex:1; }
+.reaction-chip {
+  background:var(--bg3); border:1px solid var(--border2);
+  border-radius:100px; padding:4px 10px;
+  font-size:.8rem; cursor:pointer;
+  transition:background .1s, border-color .1s;
+}
+.reaction-chip.mine {
+  background:var(--primary-glow);
+  border-color:var(--primary);
+}
+.quick-react { display:flex; gap:2px; }
+.emoji-btn {
+  background:none; border:none; cursor:pointer;
+  font-size:1.1rem; padding:4px;
+  border-radius:var(--radius-sm);
+  transition:background .1s;
+}
+.emoji-btn:hover { background:var(--bg3); }
+.post-stats { font-size:.75rem; color:var(--muted); display:flex; gap:8px; }
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   SCHEDULE / EVENTS
+───────────────────────────────────────────────────────────────────────────── */
+.section-label {
+  padding:16px 16px 6px;
+  font-size:.7rem; font-weight:700;
+  text-transform:uppercase; letter-spacing:.1em;
+  color:var(--muted);
+}
+.event-card {
+  display:flex; align-items:center; gap:14px;
+  background:var(--bg2);
+  margin:0 12px 8px; border-radius:var(--radius);
+  padding:14px; cursor:pointer;
+  border:1px solid var(--border);
+  transition:border-color .15s, transform .1s;
+  animation:fadeIn .2s ease;
+}
+.event-card:active { transform:scale(.98); }
+.event-card.today { border-color:var(--primary); background:var(--primary-glow); }
+.event-date {
+  display:flex; flex-direction:column;
+  align-items:center;
+  background:var(--bg3); border-radius:var(--radius-sm);
+  padding:6px 10px; min-width:48px;
+}
+.event-month { font-size:.65rem; font-weight:700; color:var(--primary); text-transform:uppercase; }
+.event-day   { font-size:1.4rem; font-weight:800; line-height:1.1; }
+.event-info  { flex:1; min-width:0; display:flex; flex-direction:column; gap:3px; }
+.event-title-row { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.event-title { font-weight:600; font-size:.93rem; }
+.event-type-badge {
+  font-size:.65rem; background:var(--bg3); border:1px solid var(--border2);
+  border-radius:100px; padding:2px 8px; color:var(--text2);
+  text-transform:capitalize;
+}
+.event-time     { font-size:.78rem; color:var(--text2); }
+.event-location { font-size:.75rem; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.event-rsvp-status { font-size:1.2rem; flex-shrink:0; }
+.rsvp-dot { font-size:.9rem; }
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   CHAT
+───────────────────────────────────────────────────────────────────────────── */
+.chat-list { display:flex; flex-direction:column; }
+.chat-row {
+  display:flex; align-items:center; gap:12px;
+  padding:14px 16px; cursor:pointer;
+  border-bottom:1px solid var(--border);
+  transition:background .1s;
+}
+.chat-row:active { background:var(--bg3); }
+.chat-icon {
+  width:48px; height:48px; border-radius:var(--radius);
+  background:var(--bg3); display:flex;
+  align-items:center; justify-content:center;
+  font-size:1.4rem; flex-shrink:0;
+}
+.chat-info { flex:1; min-width:0; }
+.chat-name    { font-weight:600; font-size:.93rem; margin-bottom:2px; }
+.chat-preview { font-size:.8rem; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.chat-chevron { color:var(--muted); }
+
+/* Chat room */
+.chat-room { display:flex; flex-direction:column; height:100%; }
+.chat-room-header {
+  display:flex; align-items:center; gap:12px;
+  padding:12px 16px; border-bottom:1px solid var(--border);
+  background:var(--bg); flex-shrink:0;
+}
+.back-btn-inline {
+  background:none; border:none; color:var(--primary);
+  cursor:pointer; font-size:.9rem; font-family:var(--font-body);
+  padding:0;
+}
+.chat-room-name { font-weight:700; }
+.messages-list {
+  flex:1; overflow-y:auto; padding:12px;
+  display:flex; flex-direction:column; gap:8px;
+  -webkit-overflow-scrolling:touch;
+}
+.loading-msgs, .empty-msgs { text-align:center; color:var(--muted); padding:24px; font-size:.85rem; }
+.msg-wrapper {
+  display:flex; align-items:flex-end; gap:8px;
+  animation:fadeIn .2s ease;
+}
+.msg-wrapper.me  { flex-direction:row-reverse; }
+.msg-avatar { flex-shrink:0; }
+.msg-bubble {
+  max-width:72%; border-radius:var(--radius-lg);
+  padding:10px 14px;
+}
+.bubble-me   { background:var(--primary); border-bottom-right-radius:4px; }
+.bubble-them { background:var(--bg3); border:1px solid var(--border2); border-bottom-left-radius:4px; }
+.msg-sender  { font-size:.72rem; color:var(--text2); margin-bottom:2px; }
+.msg-text    { font-size:.9rem; line-height:1.4; word-break:break-word; }
+.msg-time    { font-size:.65rem; color:rgba(255,255,255,.45); text-align:right; margin-top:3px; }
+.bubble-them .msg-time { color:var(--muted); }
+.message-input-bar {
+  display:flex; gap:8px; padding:12px;
+  border-top:1px solid var(--border);
+  background:var(--bg); flex-shrink:0;
+  padding-bottom:calc(12px + var(--safe-bottom));
+}
+.msg-input { margin:0; }
+.send-btn {
+  background:var(--primary); border:none; color:#fff;
+  width:44px; height:44px; border-radius:50%; flex-shrink:0;
+  font-size:1rem; cursor:pointer; display:flex;
+  align-items:center; justify-content:center;
+  transition:opacity .15s;
+}
+.send-btn:hover { opacity:.85; }
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   PROFILE
+───────────────────────────────────────────────────────────────────────────── */
+.profile-page { padding:16px 12px; display:flex; flex-direction:column; gap:4px; }
+.profile-card {
+  background:var(--bg2); border:1px solid var(--border);
+  border-radius:var(--radius-lg); padding:24px;
+  display:flex; flex-direction:column;
+  align-items:center; gap:8px; margin-bottom:8px;
+}
+.profile-avatar {
+  width:72px; height:72px; border-radius:50%;
+  background:linear-gradient(135deg,var(--primary),#6366f1);
+  display:flex; align-items:center; justify-content:center;
+  font-family:var(--font-display); font-size:1.8rem; font-weight:800; color:#fff;
+}
+.profile-name  { font-family:var(--font-display); font-size:1.2rem; font-weight:800; }
+.profile-email { font-size:.8rem; color:var(--muted); }
+
+.role-badge {
+  font-size:.72rem; font-weight:700; padding:3px 10px;
+  border-radius:100px; text-transform:capitalize;
+}
+.role-admin  { background:#a78bfa22; color:#a78bfa; }
+.role-coach  { background:#60a5fa22; color:#60a5fa; }
+.role-player { background:#34d39922; color:#34d399; }
+.role-parent { background:#fb923c22; color:#fb923c; }
+.role-member { background:#ffffff11; color:var(--muted); }
+
+.settings-row {
+  display:flex; align-items:center; gap:12px;
+  background:var(--bg2); border:1px solid var(--border);
+  border-radius:var(--radius); padding:13px 14px;
+  cursor:pointer; margin-bottom:6px;
+  transition:background .1s, border-color .1s;
+}
+.settings-row:active { background:var(--bg3); }
+.settings-row.danger .settings-row-label { color:var(--danger); }
+.settings-row-icon {
+  width:34px; height:34px; border-radius:var(--radius-sm);
+  background:var(--bg3); display:flex;
+  align-items:center; justify-content:center;
+  font-size:1rem; font-weight:800; color:var(--primary);
+  flex-shrink:0;
+}
+.settings-row-text  { flex:1; }
+.settings-row-label { font-size:.9rem; font-weight:500; }
+.settings-row-sub   { font-size:.75rem; color:var(--muted); margin-top:1px; }
+.settings-row-arrow { color:var(--muted); }
+.check-active { color:var(--primary); font-weight:700; }
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   MODAL
+───────────────────────────────────────────────────────────────────────────── */
+#modal-overlay {
+  position:fixed; inset:0;
+  background:#000000b0; backdrop-filter:blur(6px);
+  z-index:200; display:flex;
+  align-items:flex-end; justify-content:center;
+  padding:0;
+  transition:opacity .2s;
+}
+#modal-overlay.hidden { display:none; }
+#modal-box {
+  background:var(--bg2);
+  border:1px solid var(--border2);
+  border-radius:var(--radius-lg) var(--radius-lg) 0 0;
+  padding:24px 20px calc(24px + var(--safe-bottom));
+  width:100%; max-width:480px;
+  max-height:85dvh; overflow-y:auto;
+  display:flex; flex-direction:column; gap:14px;
+  animation:slideUp .25s cubic-bezier(.32,.72,0,1);
+}
+@keyframes slideUp {
+  from { transform:translateY(100%); }
+  to   { transform:translateY(0); }
+}
+#modal-box h3 {
+  font-family:var(--font-display); font-size:1.2rem; font-weight:800;
+}
+.modal-actions { display:flex; flex-direction:column; gap:8px; }
+
+/* Type selector */
+.type-selector { display:flex; gap:8px; }
+.type-btn {
+  flex:1; background:var(--bg3); border:1.5px solid var(--border2);
+  border-radius:var(--radius); padding:10px 8px;
+  color:var(--text2); font-family:var(--font-body);
+  font-size:.8rem; font-weight:600; cursor:pointer;
+  transition:all .15s;
+}
+.type-btn.active {
+  background:var(--primary-glow);
+  border-color:var(--primary); color:var(--primary);
+}
+
+/* Sport grid */
+.sport-grid { display:flex; flex-wrap:wrap; gap:8px; }
+.sport-btn {
+  background:var(--bg3); border:1.5px solid var(--border2);
+  border-radius:100px; padding:7px 14px;
+  color:var(--text2); font-family:var(--font-body);
+  font-size:.8rem; font-weight:600; cursor:pointer;
+  transition:all .15s;
+}
+.sport-btn.active {
+  background:var(--primary-glow);
+  border-color:var(--primary); color:var(--primary);
+}
+
+/* Role options */
+.role-options { display:flex; gap:8px; flex-wrap:wrap; }
+.role-opt-btn {
+  flex:1; min-width:80px;
+  background:var(--bg3); border:1.5px solid var(--border2);
+  border-radius:var(--radius); padding:10px 8px;
+  color:var(--text2); font-family:var(--font-body);
+  font-size:.8rem; font-weight:600; cursor:pointer;
+  text-align:center; transition:all .15s;
+}
+.role-opt-btn.active {
+  background:var(--primary-glow);
+  border-color:var(--primary); color:var(--primary);
+}
+
+/* Event detail */
+.event-detail { display:flex; flex-direction:column; gap:12px; }
+.event-detail h3 { font-family:var(--font-display); font-size:1.3rem; font-weight:800; }
+.event-detail-meta { display:flex; flex-direction:column; gap:6px; }
+.detail-row { font-size:.9rem; color:var(--text2); }
+.rsvp-counts {
+  display:flex; gap:16px;
+  background:var(--bg3); border-radius:var(--radius);
+  padding:12px 16px;
+}
+.rsvp-count { font-size:1rem; font-weight:600; }
+.rsvp-buttons { display:flex; gap:8px; }
+.rsvp-btn {
+  flex:1; background:var(--bg3);
+  border:1.5px solid var(--border2);
+  font-size:.8rem; padding:10px 4px;
+  border-radius:var(--radius); color:var(--text2);
+  transition:all .15s; cursor:pointer;
+}
+.rsvp-active-yes   { background:#10b98122; border-color:#10b981; color:#10b981; }
+.rsvp-active-maybe { background:#f59e0b22; border-color:#f59e0b; color:#f59e0b; }
+.rsvp-active-no    { background:#ef444422; border-color:#ef4444; color:#ef4444; }
+.rsvp-list { display:flex; flex-direction:column; gap:8px; max-height:180px; overflow-y:auto; }
+.rsvp-row  { display:flex; align-items:center; gap:10px; }
+.rsvp-status-icon { margin-left:auto; }
+
+/* Members */
+.members-list { display:flex; flex-direction:column; gap:8px; max-height:300px; overflow-y:auto; }
+.member-row   { display:flex; align-items:center; gap:10px; padding:4px 0; }
+.member-info  { flex:1; }
+.member-name  { font-size:.9rem; font-weight:500; }
+
+/* Invite code */
+.invite-code-display {
+  background:var(--bg3); border:1px solid var(--border2);
+  border-radius:var(--radius); padding:16px;
+  font-size:2rem; font-weight:800; letter-spacing:.25em;
+  text-align:center; color:var(--text); font-family:var(--font-display);
+}
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   EMPTY STATE
+───────────────────────────────────────────────────────────────────────────── */
+.empty-state {
+  display:flex; flex-direction:column;
+  align-items:center; justify-content:center;
+  text-align:center; padding:60px 28px;
+  gap:12px; min-height:300px;
+}
+.empty-emoji { font-size:3.5rem; }
+.empty-state h3 { font-family:var(--font-display); font-size:1.2rem; }
+.empty-state p  { color:var(--muted); font-size:.9rem; line-height:1.5; max-width:240px; }
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   TOAST
+───────────────────────────────────────────────────────────────────────────── */
+.toast {
+  position:fixed; top:calc(var(--safe-top) + 16px);
+  left:50%; transform:translateX(-50%) translateY(-8px);
+  background:var(--bg2); border:1px solid var(--border2);
+  color:var(--text); padding:10px 20px;
+  border-radius:100px; font-size:.875rem; font-weight:500;
+  z-index:999; opacity:0;
+  transition:opacity .2s, transform .2s;
+  white-space:nowrap;
+  box-shadow:0 8px 32px #00000060;
+  pointer-events:none;
+}
+.toast.show { opacity:1; transform:translateX(-50%) translateY(0); }
+.toast.toast-error { border-color:var(--danger); color:var(--danger); }
+.toast.toast-success { border-color:var(--success); }
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   ANIMATIONS
+───────────────────────────────────────────────────────────────────────────── */
+@keyframes fadeIn {
+  from { opacity:0; transform:translateY(6px); }
+  to   { opacity:1; transform:translateY(0); }
+}
+
+/* ─────────────────────────────────────────────────────────────────────────────
+   UTILITY
+───────────────────────────────────────────────────────────────────────────── */
+.hidden { display:none !important; }
+
+/* Desktop centering */
+@media (min-width: 480px) {
+  #root { max-width:430px; margin:0 auto; }
+  #modal-overlay { align-items:center; }
+  #modal-box { border-radius:var(--radius-lg); max-height:80dvh; }
+}
+
+@media (min-width: 900px) {
+  body { background:#05050a; }
+  #root { box-shadow:0 0 0 1px var(--border), 0 40px 120px #000000a0; border-radius:40px; overflow:hidden; }
+}
+</style>
+</head>
+<body>
+<div id="root">
+  <div style="height:100dvh;display:flex;align-items:center;justify-content:center">
+    <div style="text-align:center;color:#3b82f6">
+      <div style="font-size:3rem;animation:pulse-glow 2s infinite">⚡</div>
+      <div style="font-family:'Syne',sans-serif;font-size:1.2rem;font-weight:800;margin-top:12px">TeamUp</div>
+    </div>
+  </div>
+</div>
+
+<!-- Modal -->
+<div id="modal-overlay" class="hidden">
+  <div id="modal-box"></div>
+</div>
+
+<!-- Service worker registration -->
+<script>
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    // Use relative path so it works on both root domain and GitHub Pages subdirectory
+    navigator.serviceWorker.register('./sw.js')
+      .catch(err => console.log('SW registration failed:', err));
+  });
+}
+</script>
+</body>
+</html>
